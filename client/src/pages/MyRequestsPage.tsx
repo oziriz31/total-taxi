@@ -10,17 +10,22 @@ import TextField from "@mui/material/TextField";
 import Alert from "@mui/material/Alert";
 import { api } from "../api/client";
 import { useFetch } from "../api/useFetch";
-import { useIdentity } from "../identity/IdentityContext";
+import { useAuth } from "../auth/AuthContext";
 import type { TaxiBookingRequest } from "../api/types";
 import { StatusBadge } from "../components/StatusBadge";
+import { StatusStepper } from "../components/StatusStepper";
+import { RequestHistory } from "../components/RequestHistory";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { formatDate, formatMoney, formatTime } from "../lib/format";
 
 export function MyRequestsPage() {
-  const { currentEmployee } = useIdentity();
+  const { currentEmployee } = useAuth();
   const [params] = useSearchParams();
   const highlight = params.get("highlight");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [contactInputs, setContactInputs] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
 
   const { data: requests, reload } = useFetch(
     () => api.get<TaxiBookingRequest[]>("/requests?mine=true"),
@@ -76,12 +81,20 @@ export function MyRequestsPage() {
                     {r.journeyFrom} → {r.journeyTo}
                   </Typography>
                   <Typography variant="caption" color="text.secondary" sx={{ ml: 1.5 }}>
-                    {new Date(r.travelDate).toLocaleDateString()} ·{" "}
-                    {new Date(r.pickupTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                    {formatDate(r.travelDate)} · {formatTime(r.pickupTime)}
                   </Typography>
                 </Box>
                 <StatusBadge status={r.status} />
               </Stack>
+
+              <StatusStepper status={r.status} />
+
+              {r.eligibilityShortfalls?.length > 0 && (
+                <Alert severity="info" sx={{ mt: 1 }}>
+                  Some policy conditions were not fully met and were flagged to your approver:{" "}
+                  {r.eligibilityShortfalls.join(", ")}
+                </Alert>
+              )}
 
               <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
                 Reason: {r.reasonCode.replace(/_/g, " ")}
@@ -106,9 +119,11 @@ export function MyRequestsPage() {
               )}
               {r.personalUseCharge && (
                 <Alert severity="error" sx={{ mt: 1.5 }}>
-                  Personal-use charge: {r.personalUseCharge.amount} ({r.personalUseCharge.status})
+                  Personal-use charge: {formatMoney(r.personalUseCharge.amount)} ({r.personalUseCharge.status})
                 </Alert>
               )}
+
+              <RequestHistory requestId={r.id} />
 
               <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", mt: 2 }}>
                 {r.status === "DRAFT" && (
@@ -126,7 +141,7 @@ export function MyRequestsPage() {
                       color="inherit"
                       size="small"
                       disabled={busyId === r.id}
-                      onClick={() => runAction(r.id, () => api.post(`/requests/${r.id}/cancel`))}
+                      onClick={() => setConfirmCancelId(r.id)}
                     >
                       Cancel
                     </Button>
@@ -149,8 +164,14 @@ export function MyRequestsPage() {
                   <>
                     <TextField
                       size="small"
-                      placeholder="Taxi contact number"
+                      label="Taxi contact number"
+                      placeholder="+230 5xxx xxxx"
+                      helperText="Mauritius mobile format"
                       value={contactInputs[r.id] ?? ""}
+                      error={
+                        Boolean(contactInputs[r.id]) &&
+                        !/^\+?230[\s-]?5\d{3}[\s-]?\d{4}$/.test((contactInputs[r.id] ?? "").trim())
+                      }
                       onChange={(e) => setContactInputs((c) => ({ ...c, [r.id]: e.target.value }))}
                     />
                     <Button
@@ -184,6 +205,20 @@ export function MyRequestsPage() {
           </Card>
         ))}
       </Stack>
+
+      <ConfirmDialog
+        open={confirmCancelId !== null}
+        title="Cancel this request?"
+        body="This cannot be undone. You would need to create a new request."
+        confirmLabel="Cancel request"
+        confirmColor="error"
+        onCancel={() => setConfirmCancelId(null)}
+        onConfirm={() => {
+          const id = confirmCancelId!;
+          setConfirmCancelId(null);
+          runAction(id, () => api.post(`/requests/${id}/cancel`));
+        }}
+      />
     </Box>
   );
 }

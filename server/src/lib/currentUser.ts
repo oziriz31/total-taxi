@@ -1,12 +1,11 @@
 import { NextFunction, Request, Response } from "express";
 import { prisma } from "./prisma";
+import { readSessionCookie, readValidSession, touchSession } from "../auth/session";
 
-// Stand-in for the shared Auth module referenced in
-// docs/taxi-management-module-spec.md section 8. No login exists yet — the
-// caller identifies themselves via the X-Employee-Id header, which the
-// client sets from a "log in as" picker. Swap this for real session/JWT
-// auth once the platform's Auth module exists.
+// Resolved from the ttx_session cookie (see src/auth/). The old X-Employee-Id
+// header path is gone (FR-015).
 declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
   namespace Express {
     interface Request {
       currentEmployeeId?: string;
@@ -15,14 +14,18 @@ declare global {
 }
 
 export async function requireCurrentUser(req: Request, res: Response, next: NextFunction) {
-  const employeeId = req.header("x-employee-id");
-  if (!employeeId) {
-    return res.status(401).json({ error: "Missing X-Employee-Id header" });
+  const id = readSessionCookie(req);
+  const session = id ? await readValidSession(id) : null;
+  if (!session) {
+    return res.status(401).json({ error: "not authenticated" });
   }
-  const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
-  if (!employee) {
-    return res.status(401).json({ error: "Unknown employee id" });
-  }
-  req.currentEmployeeId = employeeId;
+  await touchSession(session.id);
+  req.currentEmployeeId = session.employeeId;
   next();
+}
+
+/** Load the full current employee (routes often need the role flags). */
+export async function getCurrentEmployee(req: Request) {
+  if (!req.currentEmployeeId) return null;
+  return prisma.employee.findUnique({ where: { id: req.currentEmployeeId } });
 }
