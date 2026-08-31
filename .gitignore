@@ -39,3 +39,8 @@ Thumbs.db
 *.sw?
 
 *.local
+
+# Claude Code — personal/local overrides only. .claude/settings.json (shared
+# permissions) and .claude/skills/ (spec-kit tooling) are intentionally
+# committed so the whole team gets them.
+.claude/settings.local.json
