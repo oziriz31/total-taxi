@@ -6,6 +6,9 @@ dist/
 dist-ssr/
 build/
 
+# Test coverage
+coverage/
+
 # Env files (never commit secrets/local config)
 .env
 .env.local

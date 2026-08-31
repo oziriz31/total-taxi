@@ -23,6 +23,55 @@ export function assertDeclarationSatisfied(reasonCode: ReasonCode, declarationCo
 }
 
 /**
+ * FR-001a — hard-block submission when a condition verifiable from Employee
+ * data is unmet. Reason A requires no company vehicle AND no transport
+ * allowance; reason C requires no company vehicle.
+ */
+export function assertDataVerifiableEligibility(
+  reasonCode: ReasonCode,
+  employee: Pick<Employee, "hasCompanyVehicle" | "hasTransportAllowance">,
+) {
+  const meta = getReasonMeta(reasonCode);
+  for (const cond of meta.eligibility.dataVerifiable) {
+    if (cond === "noCompanyVehicle" && employee.hasCompanyVehicle) {
+      throw new RuleViolation(
+        `Reason ${meta.label} requires that you do not have a company vehicle.`,
+      );
+    }
+    if (cond === "noTransportAllowance" && employee.hasTransportAllowance) {
+      throw new RuleViolation(
+        `Reason ${meta.label} requires that you do not have a transport allowance.`,
+      );
+    }
+  }
+}
+
+/**
+ * FR-001b — for conditions the system cannot verify, return the names of those
+ * the employee did not affirm (false / missing / below threshold). Never blocks;
+ * the caller stores this on the request and shows it to the approver.
+ */
+export function computeEligibilityShortfalls(
+  reasonCode: ReasonCode,
+  declarations: Record<string, unknown> | null | undefined,
+): string[] {
+  const meta = getReasonMeta(reasonCode);
+  const decls = (declarations ?? {}) as Record<string, unknown>;
+  const shortfalls: string[] = [];
+
+  for (const c of meta.eligibility.declaredConditions) {
+    const value = decls[c.name];
+    if (c.type === "boolean") {
+      if (value !== true) shortfalls.push(c.name);
+    } else {
+      const n = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(n) || (c.min !== undefined && n < c.min)) shortfalls.push(c.name);
+    }
+  }
+  return shortfalls;
+}
+
+/**
  * Spec section 3.2 — approver resolution. Returns the employee id that must
  * approve this request, or throws if the org chart can't satisfy the
  * ManCom requirement for reasons G/H.

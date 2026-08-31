@@ -11,31 +11,25 @@ import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import List from "@mui/material/List";
 import ListItemButton from "@mui/material/ListItemButton";
+import Autocomplete from "@mui/material/Autocomplete";
 import UploadFileIcon from "@mui/icons-material/UploadFile";
 import { DataGrid } from "@mui/x-data-grid";
 import type { GridColDef } from "@mui/x-data-grid";
 import { api } from "../api/client";
 import { useFetch } from "../api/useFetch";
-import { useIdentity } from "../identity/IdentityContext";
+import { useAuth } from "../auth/AuthContext";
 import type { InvoiceBatch, InvoiceLine, PersonalUseCharge, TaxiBookingRequest } from "../api/types";
 import { StatusBadge } from "../components/StatusBadge";
-
-// Rs X,XXX.XX — see docs/ui-ux-design-requirements.md section 9 (currency
-// formatting was previously a raw float everywhere).
-function formatCurrency(amount: number) {
-  return `Rs ${amount.toLocaleString("en-MU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
+import { formatMoney as formatCurrency } from "../lib/format";
 
 export function HrMonitoringPage() {
-  const { currentEmployee } = useIdentity();
+  const { currentEmployee } = useAuth();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // --- Invoice batches -----------------------------------------------
-  // Each fetch below is gated on currentEmployee.id so it waits for the
-  // identity picker to resolve a logged-in employee before calling an API
-  // that requires the X-Employee-Id header (see NewRequestPage for the
-  // same fix and why it's needed).
+  // Each fetch is gated on currentEmployee so it waits for the session to
+  // resolve before calling an authenticated endpoint.
   const { data: batches, reload: reloadBatches } = useFetch(
     () => (currentEmployee ? api.get<InvoiceBatch[]>("/invoices/batches") : Promise.resolve(null)),
     [currentEmployee?.id]
@@ -48,6 +42,16 @@ export function HrMonitoringPage() {
   const [newMonth, setNewMonth] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [matchInputs, setMatchInputs] = useState<Record<string, string>>({});
+
+  // Candidate requests for manual matching — surfaced as a name-search combobox
+  // so no HR user ever needs to know or paste a cuid (design doc §6).
+  const { data: matchCandidates } = useFetch(
+    () =>
+      currentEmployee
+        ? api.get<TaxiBookingRequest[]>("/requests?status=BOOKED,COMPLETED")
+        : Promise.resolve(null),
+    [currentEmployee?.id],
+  );
 
   async function withBusy(action: () => Promise<unknown>) {
     setBusy(true);
@@ -125,12 +129,17 @@ export function HrMonitoringPage() {
       renderCell: ({ row }) =>
         row.matchStatus !== "MATCHED" ? (
           <Stack direction="row" spacing={0.5} sx={{ alignItems: "center", py: 1 }}>
-            <TextField
+            <Autocomplete<TaxiBookingRequest>
               size="small"
-              placeholder="Request id"
-              value={matchInputs[row.id] ?? ""}
-              onChange={(e) => setMatchInputs((m) => ({ ...m, [row.id]: e.target.value }))}
-              sx={{ width: 110 }}
+              sx={{ width: 200 }}
+              options={matchCandidates ?? []}
+              getOptionLabel={(o) =>
+                `${o.employee?.name ?? "?"} · ${o.journeyFrom}→${o.journeyTo}`
+              }
+              onChange={(_e, value) =>
+                setMatchInputs((m) => ({ ...m, [row.id]: value?.id ?? "" }))
+              }
+              renderInput={(params) => <TextField {...params} placeholder="Find request…" />}
             />
             <Button
               size="small"

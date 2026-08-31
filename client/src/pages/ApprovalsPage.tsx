@@ -7,16 +7,20 @@ import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
 import TextField from "@mui/material/TextField";
 import Alert from "@mui/material/Alert";
+import Chip from "@mui/material/Chip";
 import { api } from "../api/client";
 import { useFetch } from "../api/useFetch";
-import { useIdentity } from "../identity/IdentityContext";
+import { useAuth } from "../auth/AuthContext";
 import type { TaxiBookingRequest } from "../api/types";
 import { StatusBadge } from "../components/StatusBadge";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { formatDate, formatTime } from "../lib/format";
 
 export function ApprovalsPage() {
-  const { currentEmployee } = useIdentity();
+  const { currentEmployee } = useAuth();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState<Record<string, string>>({});
+  const [confirmRejectId, setConfirmRejectId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const { data: pending, reload: reloadPending } = useFetch(
@@ -123,14 +127,21 @@ export function ApprovalsPage() {
                 </Stack>
 
                 <Typography variant="body2" color="text.secondary" sx={{ my: 1 }}>
-                  {r.journeyFrom} → {r.journeyTo} · {new Date(r.travelDate).toLocaleDateString()} ·{" "}
-                  {new Date(r.pickupTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                  {r.journeyFrom} → {r.journeyTo} · {formatDate(r.travelDate)} · {formatTime(r.pickupTime)}
                   {r.lateBooking && <Box component="span" color="warning.main"> · late booking</Box>}
                 </Typography>
                 {r.justification && (
                   <Typography variant="body2" color="text.secondary">
                     Justification: {r.justification}
                   </Typography>
+                )}
+                {r.eligibilityShortfalls?.length > 0 && (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    label={`Eligibility shortfall: ${r.eligibilityShortfalls.join(", ")}`}
+                    sx={{ mt: 0.5 }}
+                  />
                 )}
 
                 <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", mt: 1.5 }}>
@@ -154,9 +165,7 @@ export function ApprovalsPage() {
                     color="error"
                     size="small"
                     disabled={busyId === r.id || !rejectReason[r.id]}
-                    onClick={() =>
-                      runAction(r.id, () => api.post(`/requests/${r.id}/reject`, { reason: rejectReason[r.id] }))
-                    }
+                    onClick={() => setConfirmRejectId(r.id)}
                   >
                     Reject
                   </Button>
@@ -166,6 +175,20 @@ export function ApprovalsPage() {
           ))}
         </Stack>
       </Box>
+
+      <ConfirmDialog
+        open={confirmRejectId !== null}
+        title="Reject this request?"
+        body="The employee will be notified. They can submit a new request if needed."
+        confirmLabel="Reject"
+        confirmColor="error"
+        onCancel={() => setConfirmRejectId(null)}
+        onConfirm={() => {
+          const id = confirmRejectId!;
+          setConfirmRejectId(null);
+          runAction(id, () => api.post(`/requests/${id}/reject`, { reason: rejectReason[id] }));
+        }}
+      />
     </Box>
   );
 }
