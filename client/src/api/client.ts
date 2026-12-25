@@ -1,14 +1,3 @@
-const CURRENT_EMPLOYEE_KEY = "taxi.currentEmployeeId";
-
-export function getCurrentEmployeeId(): string | null {
-  return localStorage.getItem(CURRENT_EMPLOYEE_KEY);
-}
-
-export function setCurrentEmployeeId(id: string | null) {
-  if (id) localStorage.setItem(CURRENT_EMPLOYEE_KEY, id);
-  else localStorage.removeItem(CURRENT_EMPLOYEE_KEY);
-}
-
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -17,15 +6,27 @@ export class ApiError extends Error {
   }
 }
 
+// Where to send the user on a 401. Set by AuthContext so a stale/expired
+// session anywhere in the app bounces to the login screen.
+let onUnauthorized: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorized = fn;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const employeeId = getCurrentEmployeeId();
   const headers: Record<string, string> = {
-    ...(options.body && !(options.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
-    ...(employeeId ? { "X-Employee-Id": employeeId } : {}),
+    ...(options.body && !(options.body instanceof FormData)
+      ? { "Content-Type": "application/json" }
+      : {}),
     ...((options.headers as Record<string, string>) ?? {}),
   };
 
-  const res = await fetch(`/api${path}`, { ...options, headers });
+  const res = await fetch(`/api${path}`, { ...options, headers, credentials: "include" });
+
+  if (res.status === 401 && !path.startsWith("/auth/")) {
+    onUnauthorized?.();
+  }
+
   const isJson = res.headers.get("content-type")?.includes("application/json");
   const body = isJson ? await res.json() : undefined;
 

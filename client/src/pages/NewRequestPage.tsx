@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import Box from "@mui/material/Box";
@@ -13,74 +13,119 @@ import Checkbox from "@mui/material/Checkbox";
 import Button from "@mui/material/Button";
 import { DatePicker } from "@mui/x-date-pickers/DatePicker";
 import { TimePicker } from "@mui/x-date-pickers/TimePicker";
+import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
 import { api } from "../api/client";
 import { useFetch } from "../api/useFetch";
-import { useIdentity } from "../identity/IdentityContext";
+import { useAuth } from "../auth/AuthContext";
 import type { ReasonCode, ReasonCodeMeta, TaxiBookingRequest } from "../api/types";
 
-const emptyForm = {
-  reasonCode: "" as ReasonCode | "",
-  journeyFrom: "",
+const DEFAULT_ORIGIN = "Head Office, Port Louis";
+const DRAFT_KEY = "taxi.newRequestDraft";
+
+interface FormState {
+  reasonCode: ReasonCode | "";
+  journeyFrom: string;
+  journeyTo: string;
+  travelDate: string | null; // ISO date, so it can be persisted
+  pickupTime: string | null; // "HH:mm"
+  declarationConfirmed: boolean;
+  justification: string;
+  declarations: Record<string, boolean | number>;
+}
+
+const emptyForm: FormState = {
+  reasonCode: "",
+  journeyFrom: DEFAULT_ORIGIN,
   journeyTo: "",
-  travelDate: null as Dayjs | null,
-  pickupTime: null as Dayjs | null,
+  travelDate: null,
+  pickupTime: null,
   declarationConfirmed: false,
   justification: "",
+  declarations: {},
 };
 
+function loadDraft(): FormState {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    if (raw) return { ...emptyForm, ...JSON.parse(raw) };
+  } catch {
+    /* ignore */
+  }
+  return emptyForm;
+}
+
 export function NewRequestPage() {
-  const { currentEmployee } = useIdentity();
+  const { currentEmployee } = useAuth();
   const navigate = useNavigate();
-  // Depends on currentEmployee.id so this waits until the identity picker
-  // has resolved a logged-in employee — otherwise this fetch races the
-  // IdentityProvider's initial load and hits the API with no
-  // X-Employee-Id header, which the server rejects with 401.
   const { data: reasonCodes } = useFetch(
-    () => (currentEmployee ? api.get<ReasonCodeMeta[]>("/requests/reason-codes") : Promise.resolve(null)),
-    [currentEmployee?.id]
+    () => api.get<ReasonCodeMeta[]>("/requests/reason-codes"),
+    [],
   );
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState<FormState>(loadDraft);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
 
-  const selectedMeta = reasonCodes?.find((r) => r.code === form.reasonCode);
+  const selectedMeta = useMemo(
+    () => reasonCodes?.find((r) => r.code === form.reasonCode),
+    [reasonCodes, form.reasonCode],
+  );
+
+  // Autosave the draft (the target user is often filling this in on the way out
+  // the door — docs/ui-ux-design-requirements.md §3).
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try {
+        localStorage.setItem(DRAFT_KEY, JSON.stringify(form));
+      } catch {
+        /* ignore */
+      }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [form]);
 
   if (!currentEmployee) return <Typography>Loading…</Typography>;
+
+  function setField<K extends keyof FormState>(key: K, value: FormState[K]) {
+    setForm((f) => ({ ...f, [key]: value }));
+  }
+
+  function validateField(name: string, value: string) {
+    setFieldErrors((e) => ({ ...e, [name]: value.trim() ? "" : "Required" }));
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
 
-    if (!form.reasonCode) {
-      setError("Please select a reason for the taxi request.");
-      return;
-    }
+    if (!form.reasonCode) return setError("Please select a reason for the taxi request.");
     if (selectedMeta?.requiresDeclaration && !form.declarationConfirmed) {
-      setError("You must confirm that all alternative transport options have been exhausted.");
-      return;
+      return setError("You must confirm that all alternative transport options have been exhausted.");
+    }
+    if (!form.journeyFrom.trim() || !form.journeyTo.trim()) {
+      return setError("Please enter both the from and to locations.");
     }
     if (!form.travelDate || !form.pickupTime) {
-      setError("Please select a travel date and pick-up time.");
-      return;
+      return setError("Please select a travel date and pick-up time.");
     }
 
     setSubmitting(true);
     try {
-      const dateStr = form.travelDate.format("YYYY-MM-DD");
-      const timeStr = form.pickupTime.format("HH:mm:ss");
       const created = await api.post<TaxiBookingRequest>("/requests", {
         reasonCode: form.reasonCode,
         declarationConfirmed: form.declarationConfirmed,
         justification: form.justification || undefined,
         journeyFrom: form.journeyFrom,
         journeyTo: form.journeyTo,
-        travelDate: `${dateStr}T00:00:00`,
-        pickupTime: `${dateStr}T${timeStr}`,
+        travelDate: `${form.travelDate}T00:00:00`,
+        pickupTime: `${form.travelDate}T${form.pickupTime}:00`,
+        eligibilityDeclarations: form.declarations,
       });
+      localStorage.removeItem(DRAFT_KEY);
       navigate(`/my-requests?highlight=${created.id}`);
-    } catch (err: any) {
-      setError(err.message ?? "Failed to create request");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create request");
     } finally {
       setSubmitting(false);
     }
@@ -92,14 +137,15 @@ export function NewRequestPage() {
         Taxi Booking Form
       </Typography>
 
-      <Alert severity="error" variant="filled" sx={{ mb: 3, fontWeight: 600 }}>
+      {/* FR-013 — persistent, always visible on the form. */}
+      <Alert severity="error" variant="filled" sx={{ mb: 3, fontWeight: 600 }} role="note">
         Taxi services are strictly for business use only. Personal use is prohibited.
       </Alert>
 
       <Paper variant="outlined" sx={{ p: 3 }}>
-        <Box component="form" onSubmit={handleSubmit}>
+        <Box component="form" onSubmit={handleSubmit} noValidate>
           <Stack spacing={2.5}>
-            <Stack direction="row" spacing={2}>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
               <TextField label="Employee Name" value={currentEmployee.name} disabled fullWidth />
               <TextField label="Position" value={currentEmployee.position} disabled fullWidth />
             </Stack>
@@ -109,12 +155,13 @@ export function NewRequestPage() {
               select
               label="Reason"
               value={form.reasonCode}
-              onChange={(e) => setForm((f) => ({ ...f, reasonCode: e.target.value as ReasonCode }))}
-              helperText={selectedMeta?.description}
+              onChange={(e) => setField("reasonCode", e.target.value as ReasonCode)}
+              helperText={selectedMeta?.description ?? "Pick the reason that matches your trip"}
               required
               fullWidth
+              aria-required
             >
-              <MenuItem value="" disabled={!reasonCodes}>
+              <MenuItem value="" disabled>
                 {reasonCodes ? "Select a reason…" : "Loading reasons…"}
               </MenuItem>
               {reasonCodes?.map((r) => (
@@ -124,11 +171,40 @@ export function NewRequestPage() {
               ))}
             </TextField>
 
+            {selectedMeta?.eligibility.declaredConditions.map((c) =>
+              c.type === "boolean" ? (
+                <FormControlLabel
+                  key={c.name}
+                  control={
+                    <Checkbox
+                      checked={Boolean(form.declarations[c.name])}
+                      onChange={(e) =>
+                        setField("declarations", { ...form.declarations, [c.name]: e.target.checked })
+                      }
+                    />
+                  }
+                  label={c.label}
+                />
+              ) : (
+                <TextField
+                  key={c.name}
+                  type="number"
+                  label={c.label}
+                  value={form.declarations[c.name] ?? ""}
+                  onChange={(e) =>
+                    setField("declarations", { ...form.declarations, [c.name]: Number(e.target.value) })
+                  }
+                  helperText={c.min !== undefined ? `Policy expects at least ${c.min}` : undefined}
+                  fullWidth
+                />
+              ),
+            )}
+
             {selectedMeta?.code === "H_EXCEPTIONAL_CASE" && (
               <TextField
                 label="Justification"
                 value={form.justification}
-                onChange={(e) => setForm((f) => ({ ...f, justification: e.target.value }))}
+                onChange={(e) => setField("justification", e.target.value)}
                 multiline
                 rows={3}
                 required
@@ -141,41 +217,52 @@ export function NewRequestPage() {
                 control={
                   <Checkbox
                     checked={form.declarationConfirmed}
-                    onChange={(e) => setForm((f) => ({ ...f, declarationConfirmed: e.target.checked }))}
+                    onChange={(e) => setField("declarationConfirmed", e.target.checked)}
                   />
                 }
                 label="I confirm that all alternative transport options have been exhausted prior to requesting a taxi."
               />
             )}
 
-            <Stack direction="row" spacing={2}>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
               <TextField
                 label="From"
                 value={form.journeyFrom}
-                onChange={(e) => setForm((f) => ({ ...f, journeyFrom: e.target.value }))}
+                onChange={(e) => setField("journeyFrom", e.target.value)}
+                onBlur={(e) => validateField("journeyFrom", e.target.value)}
+                error={Boolean(fieldErrors.journeyFrom)}
+                helperText={fieldErrors.journeyFrom}
                 required
                 fullWidth
               />
               <TextField
                 label="To"
                 value={form.journeyTo}
-                onChange={(e) => setForm((f) => ({ ...f, journeyTo: e.target.value }))}
+                onChange={(e) => setField("journeyTo", e.target.value)}
+                onBlur={(e) => validateField("journeyTo", e.target.value)}
+                error={Boolean(fieldErrors.journeyTo)}
+                helperText={fieldErrors.journeyTo}
                 required
                 fullWidth
               />
             </Stack>
 
-            <Stack direction="row" spacing={2}>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
               <DatePicker
                 label="Date"
-                value={form.travelDate}
-                onChange={(value) => setForm((f) => ({ ...f, travelDate: value }))}
+                value={form.travelDate ? dayjs(form.travelDate) : null}
+                onChange={(value: Dayjs | null) =>
+                  setField("travelDate", value ? value.format("YYYY-MM-DD") : null)
+                }
                 slotProps={{ textField: { required: true, fullWidth: true } }}
               />
               <TimePicker
                 label="Pick-up Time"
-                value={form.pickupTime}
-                onChange={(value) => setForm((f) => ({ ...f, pickupTime: value }))}
+                ampm={false}
+                value={form.pickupTime ? dayjs(`2000-01-01T${form.pickupTime}`) : null}
+                onChange={(value: Dayjs | null) =>
+                  setField("pickupTime", value ? value.format("HH:mm") : null)
+                }
                 slotProps={{ textField: { required: true, fullWidth: true } }}
               />
             </Stack>
@@ -184,9 +271,8 @@ export function NewRequestPage() {
               <Alert severity="warning">
                 This reason requires approval from a ManCom member
                 {selectedMeta.requiresWorkAttendanceClearance
-                  ? " and separate ManCom clearance to attend work before the taxi can be booked"
-                  : ""}
-                .
+                  ? ". For emergency work, a ManCom member must also clear you to attend work before this can be submitted."
+                  : "."}
               </Alert>
             )}
 
@@ -197,7 +283,8 @@ export function NewRequestPage() {
                 {submitting ? "Saving…" : "Save Draft"}
               </Button>
               <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>
-                Saved as a draft first — submit it for N+1/ManCom approval from "My Requests".
+                Saved as a draft first — submit it for N+1 / ManCom approval from "My Requests".
+                Your entries are kept on this device until you submit.
               </Typography>
             </Box>
           </Stack>

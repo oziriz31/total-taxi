@@ -1,13 +1,32 @@
 import { prisma } from "./prisma";
-import { sameLocality } from "./bookingRules";
+import { recordEntityAudit, type Tx } from "./audit";
+import { PLACE_ALIASES } from "./placeAliases";
 
 /**
- * Spec section 5, step 2 — auto-match invoice lines to booking requests by
- * date + route. Only auto-matches when exactly one candidate is found;
- * ambiguous or absent matches are left for HR to resolve manually, since a
- * wrong auto-match would defeat the point of the reconciliation.
+ * Normalise a place string for comparison (research.md R8): lowercase,
+ * punctuation → space, collapse whitespace, then apply the curated alias map.
  */
-export async function autoMatchBatch(batchId: string) {
+export function normalisePlace(s: string): string {
+  const base = s
+    .toLowerCase()
+    .replace(/[.,;:'"()\-/]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return PLACE_ALIASES[base] ?? base;
+}
+
+export function placesMatch(a: string, b: string): boolean {
+  return normalisePlace(a) === normalisePlace(b);
+}
+
+/**
+ * Spec section 5, step 2 (FR-009) — auto-match invoice lines to booking
+ * requests by same calendar day + normalised route. Only auto-matches when
+ * exactly one candidate is found; ambiguous or absent matches are left for HR
+ * to resolve manually. Each match is written with an append-only AuditEvent in
+ * the same transaction (constitution III).
+ */
+export async function autoMatchBatch(batchId: string, actorId: string) {
   const lines = await prisma.taxiVendorInvoiceLine.findMany({
     where: { batchId, matchStatus: "UNMATCHED" },
   });
@@ -28,13 +47,23 @@ export async function autoMatchBatch(batchId: string) {
     });
 
     const routeMatches = candidates.filter(
-      (c) => sameLocality(c.journeyFrom, line.fromLocation) && sameLocality(c.journeyTo, line.toLocation)
+      (c) => placesMatch(c.journeyFrom, line.fromLocation) && placesMatch(c.journeyTo, line.toLocation),
     );
 
     if (routeMatches.length === 1) {
-      await prisma.taxiVendorInvoiceLine.update({
-        where: { id: line.id },
-        data: { matchedRequestId: routeMatches[0].id, matchStatus: "MATCHED" },
+      await prisma.$transaction(async (tx: Tx) => {
+        await tx.taxiVendorInvoiceLine.update({
+          where: { id: line.id },
+          data: { matchedRequestId: routeMatches[0].id, matchStatus: "MATCHED" },
+        });
+        await recordEntityAudit({
+          tx,
+          entityType: "INVOICE_LINE",
+          entityId: line.id,
+          actorId,
+          action: "LINE_MATCHED",
+          note: "auto-match",
+        });
       });
       matched++;
     }

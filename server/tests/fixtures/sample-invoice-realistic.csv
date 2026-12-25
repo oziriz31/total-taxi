@@ -1,0 +1,23 @@
+vendorTripRef,date,from,to,amount,waitingTimeCharge
+RX-01,2026-09-01,Head Office Port Louis,Quatre Bornes,450,0
+RX-02,2026-09-02,"HEAD OFFICE, PORT LOUIS",quatre bornes,455,0
+RX-03,2026-09-03,head office  port louis,Quatre-Bornes,460,30
+RX-04,2026-09-04,HQ,Quatre Bornes,450,0
+RX-05,2026-09-05,"Head Office, Port Louis",Curepipe,600,0
+RX-06,2026-09-06,Head office port louis,CUREPIPE,610,0
+RX-07,2026-09-07,"head office, port louis.",Curepipe ,600,60
+RX-08,2026-09-08,HQ,Curepipe,605,0
+RX-09,2026-09-09,Airport,"Head Office, Port Louis",900,0
+RX-10,2026-09-10,airport,Head Office Port Louis,910,0
+RX-11,2026-09-11,SSR Airport,"head office, port louis",905,0
+RX-12,2026-09-12,Airport.,HQ,900,120
+RX-13,2026-09-13,Ebene,Rose Hill,300,0
+RX-14,2026-09-14,EBENE,rose hill,305,0
+RX-15,2026-09-15,ebene ,Rose-Hill,300,0
+RX-16,2026-09-16,Ebene,Rose Hill,310,30
+RX-17,2026-09-17,Bagatelle,Vacoas,280,0
+RX-18,2026-09-18,BAGATELLE,vacoas,285,0
+RX-19,2026-09-19,Bagatelle.,Vacoas,280,0
+RX-20,2026-09-20,bagatelle,Vacoas ,290,0
+RX-21,2026-09-21,Nowhere Town,Elsewhere City,500,0
+RX-22,2026-09-22,Port Louis Waterfront,Grand Baie,700,0

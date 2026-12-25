@@ -1,82 +1,104 @@
 import { Router } from "express";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
-import { requireCurrentUser } from "../lib/currentUser";
-import { recordAuditEvent } from "../lib/audit";
+import { requireCurrentUser, getCurrentEmployee } from "../lib/currentUser";
+import { applyRequestTransition, type Tx } from "../lib/audit";
+import { writeIntents } from "../lib/notifications";
+import { wrap } from "../lib/httpErrors";
 import { getReasonMeta, REASON_CODES } from "../lib/reasonCodes";
 import {
   assertApproverEligible,
+  assertDataVerifiableEligibility,
   assertDeclarationSatisfied,
+  computeEligibilityShortfalls,
   findShareWindow,
   isLateBooking,
   RuleViolation,
   sameLocality,
 } from "../lib/bookingRules";
+import { assertApproverFor, assertHR, assertManCom, assertSelf } from "../lib/authorize";
 import { REASON_CODE_VALUES, asReasonCode, asRequestStatus } from "../lib/enums";
 
 export const requestsRouter = Router();
 requestsRouter.use(requireCurrentUser);
-
-function handleRuleViolation(res: any, err: unknown) {
-  if (err instanceof RuleViolation) {
-    return res.status(422).json({ error: err.message });
-  }
-  throw err;
-}
 
 requestsRouter.get("/reason-codes", (_req, res) => {
   res.json(REASON_CODES);
 });
 
 // List requests. Query params:
-//   mine=true                        -> requests submitted by the current user
-//   forApproval=true                 -> pending requests where current user is the resolved approver
-//   needsWorkAttendanceClearance=true -> reason-G drafts awaiting ManCom clearance (spec 3.2)
+//   mine=true                         -> requests submitted by the current user
+//   forApproval=true                  -> pending requests the current user may approve
+//   needsWorkAttendanceClearance=true -> reason-G drafts awaiting ManCom clearance
 //   status=PENDING_APPROVAL,...
-requestsRouter.get("/", async (req, res) => {
-  const { mine, forApproval, needsWorkAttendanceClearance, status } = req.query;
-  const where: any = {};
+requestsRouter.get(
+  "/",
+  wrap(async (req, res) => {
+    const { mine, forApproval, needsWorkAttendanceClearance, status } = req.query;
+    const me = await getCurrentEmployee(req);
+    const where: Record<string, unknown> = {};
 
-  if (mine === "true") {
-    where.employeeId = req.currentEmployeeId;
-  }
-  if (forApproval === "true") {
-    const me = await prisma.employee.findUnique({ where: { id: req.currentEmployeeId! } });
-    where.status = "PENDING_APPROVAL";
-    if (me?.isManCom) {
-      where.OR = [
-        { employee: { managerId: req.currentEmployeeId } },
-        { reasonCode: { in: ["G_EMERGENCY_WORK", "H_EXCEPTIONAL_CASE"] } },
-      ];
-    } else {
-      where.employee = { managerId: req.currentEmployeeId };
+    if (mine === "true") {
+      where.employeeId = req.currentEmployeeId;
     }
-  }
-  if (needsWorkAttendanceClearance === "true") {
-    where.status = "DRAFT";
-    where.reasonCode = "G_EMERGENCY_WORK";
-    where.workAttendanceClearedAt = null;
-  }
-  if (typeof status === "string") {
-    where.status = { in: status.split(",") };
-  }
+    if (forApproval === "true") {
+      where.status = "PENDING_APPROVAL";
+      if (me?.isManCom) {
+        where.OR = [
+          { employee: { managerId: req.currentEmployeeId } },
+          { reasonCode: { in: ["G_EMERGENCY_WORK", "H_EXCEPTIONAL_CASE"] } },
+        ];
+      } else {
+        where.employee = { managerId: req.currentEmployeeId };
+      }
+    }
+    if (needsWorkAttendanceClearance === "true") {
+      where.status = "DRAFT";
+      where.reasonCode = "G_EMERGENCY_WORK";
+      where.workAttendanceClearedAt = null;
+    }
+    if (typeof status === "string") {
+      where.status = { in: status.split(",") };
+    }
 
-  const requests = await prisma.taxiBookingRequest.findMany({
-    where,
-    include: { employee: true, approver: true, personalUseCharge: true },
-    orderBy: { createdAt: "desc" },
-  });
-  res.json(requests);
-});
+    const requests = await prisma.taxiBookingRequest.findMany({
+      where,
+      include: { employee: true, approver: true, personalUseCharge: true },
+      orderBy: { createdAt: "desc" },
+    });
+    res.json(requests);
+  }),
+);
 
-requestsRouter.get("/:id", async (req, res) => {
-  const request = await prisma.taxiBookingRequest.findUnique({
-    where: { id: req.params.id },
-    include: { employee: true, approver: true, personalUseCharge: true, auditEvents: { orderBy: { createdAt: "asc" } } },
-  });
-  if (!request) return res.status(404).json({ error: "Request not found" });
-  res.json(request);
-});
+requestsRouter.get(
+  "/:id",
+  wrap(async (req, res) => {
+    const request = await prisma.taxiBookingRequest.findUnique({
+      where: { id: req.params.id },
+      include: {
+        employee: true,
+        approver: true,
+        personalUseCharge: true,
+        auditEvents: { orderBy: { createdAt: "asc" } },
+        notificationIntents: true,
+      },
+    });
+    if (!request) return res.status(404).json({ error: "Request not found" });
+
+    // Visible to the requester, its approver, or HR (FR-014).
+    const me = await getCurrentEmployee(req);
+    const allowed =
+      request.employeeId === req.currentEmployeeId ||
+      request.approverId === req.currentEmployeeId ||
+      request.employee.managerId === req.currentEmployeeId ||
+      Boolean(me?.isHR) ||
+      Boolean(me?.isManCom && getReasonMeta(asReasonCode(request.reasonCode)).requiresManComApprover);
+    if (!allowed) return res.status(403).json({ error: "not permitted" });
+
+    res.json(request);
+  }),
+);
 
 const createSchema = z.object({
   reasonCode: z.enum(REASON_CODE_VALUES),
@@ -86,87 +108,111 @@ const createSchema = z.object({
   journeyTo: z.string().min(1),
   travelDate: z.coerce.date(),
   pickupTime: z.coerce.date(),
+  eligibilityDeclarations: z.record(z.unknown()).optional(),
 });
 
 // Create a Draft request (Appendix 1 form).
-requestsRouter.post("/", async (req, res) => {
-  const parsed = createSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+requestsRouter.post(
+  "/",
+  wrap(async (req, res) => {
+    const parsed = createSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const employee = await prisma.employee.findUnique({ where: { id: req.currentEmployeeId! } });
-  if (!employee) return res.status(401).json({ error: "Unknown employee" });
+    const employee = await getCurrentEmployee(req);
+    if (!employee) return res.status(401).json({ error: "not authenticated" });
 
-  const request = await prisma.taxiBookingRequest.create({
-    data: {
-      employeeId: employee.id,
-      positionSnapshot: employee.position,
-      departmentSnapshot: employee.department,
-      status: "DRAFT",
-      ...parsed.data,
-    },
-  });
-  res.status(201).json(request);
-});
+    const { eligibilityDeclarations, ...rest } = parsed.data;
+    const request = await prisma.taxiBookingRequest.create({
+      data: {
+        employeeId: employee.id,
+        positionSnapshot: employee.position,
+        departmentSnapshot: employee.department,
+        status: "DRAFT",
+        eligibilityDeclarations: (eligibilityDeclarations ?? {}) as Prisma.InputJsonValue,
+        ...rest,
+      },
+    });
+    res.status(201).json(request);
+  }),
+);
 
 const updateSchema = createSchema.partial();
 
-requestsRouter.patch("/:id", async (req, res) => {
-  const existing = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
-  if (!existing) return res.status(404).json({ error: "Request not found" });
-  if (existing.employeeId !== req.currentEmployeeId) return res.status(403).json({ error: "Not your request" });
-  if (existing.status !== "DRAFT") return res.status(409).json({ error: "Only draft requests can be edited" });
+requestsRouter.patch(
+  "/:id",
+  wrap(async (req, res) => {
+    const existing = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ error: "Request not found" });
+    assertSelf(req.currentEmployeeId!, existing.employeeId);
+    if (existing.status !== "DRAFT") return res.status(409).json({ error: "Only draft requests can be edited" });
 
-  const parsed = updateSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+    const parsed = updateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const updated = await prisma.taxiBookingRequest.update({
-    where: { id: req.params.id },
-    data: parsed.data,
-  });
-  res.json(updated);
-});
+    const { eligibilityDeclarations, ...rest } = parsed.data;
+    const updated = await prisma.taxiBookingRequest.update({
+      where: { id: req.params.id },
+      data: {
+        ...rest,
+        ...(eligibilityDeclarations !== undefined
+          ? { eligibilityDeclarations: eligibilityDeclarations as Prisma.InputJsonValue }
+          : {}),
+      },
+    });
+    res.json(updated);
+  }),
+);
 
 // Reason G's first gate: ManCom clears the employee to attend work at all,
-// distinct from and prior to the booking approval (spec section 3.2).
-requestsRouter.post("/:id/clear-work-attendance", async (req, res) => {
-  try {
+// distinct from and prior to the booking approval (data-model §state machine).
+requestsRouter.post(
+  "/:id/clear-work-attendance",
+  wrap(async (req, res) => {
     const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
     if (!request) return res.status(404).json({ error: "Request not found" });
     if (request.reasonCode !== "G_EMERGENCY_WORK") {
       throw new RuleViolation("Work-attendance clearance only applies to reason G (Emergency Work).");
     }
-    const actor = await prisma.employee.findUnique({ where: { id: req.currentEmployeeId! } });
-    if (!actor?.isManCom) {
-      throw new RuleViolation("Only a ManCom member can clear work attendance for emergency work.");
-    }
-    const updated = await prisma.taxiBookingRequest.update({
-      where: { id: req.params.id },
-      data: { workAttendanceClearedAt: new Date() },
-    });
+    const actor = await getCurrentEmployee(req);
+    if (!actor) return res.status(401).json({ error: "not authenticated" });
+    assertManCom(actor);
+
+    const updated = await prisma.$transaction(async (tx: Tx) =>
+      applyRequestTransition({
+        tx,
+        requestId: request.id,
+        from: asRequestStatus(request.status),
+        to: asRequestStatus(request.status), // non-transition note
+        actorId: actor.id,
+        action: "WORK_ATTENDANCE_CLEARED",
+        note: "Cleared to attend work",
+        extraData: { workAttendanceClearedAt: new Date(), workAttendanceClearedById: actor.id },
+      }),
+    );
     res.json(updated);
-  } catch (err) {
-    handleRuleViolation(res, err);
-  }
-});
+  }),
+);
 
 // Submit for approval: Draft -> PendingApproval.
-requestsRouter.post("/:id/submit", async (req, res) => {
-  try {
+requestsRouter.post(
+  "/:id/submit",
+  wrap(async (req, res) => {
     const request = await prisma.taxiBookingRequest.findUnique({
       where: { id: req.params.id },
       include: { employee: true },
     });
     if (!request) return res.status(404).json({ error: "Request not found" });
-    if (request.employeeId !== req.currentEmployeeId) return res.status(403).json({ error: "Not your request" });
+    assertSelf(req.currentEmployeeId!, request.employeeId);
     if (request.status !== "DRAFT") return res.status(409).json({ error: "Request is not in Draft" });
 
     const reasonCode = asReasonCode(request.reasonCode);
     assertDeclarationSatisfied(reasonCode, request.declarationConfirmed);
+    assertDataVerifiableEligibility(reasonCode, request.employee);
 
     const meta = getReasonMeta(reasonCode);
     if (meta.requiresWorkAttendanceClearance && !request.workAttendanceClearedAt) {
       throw new RuleViolation(
-        "Reason G requires ManCom clearance to attend work before the taxi booking can be submitted for approval."
+        "Reason G requires ManCom clearance to attend work before the taxi booking can be submitted for approval.",
       );
     }
     if (!meta.requiresManComApprover && !request.employee.managerId) {
@@ -175,10 +221,13 @@ requestsRouter.post("/:id/submit", async (req, res) => {
 
     const submittedAt = new Date();
     const lateBooking = isLateBooking(reasonCode, request.travelDate, submittedAt);
+    const eligibilityShortfalls = computeEligibilityShortfalls(
+      reasonCode,
+      request.eligibilityDeclarations as Record<string, unknown>,
+    );
 
-    // Mandatory-sharing check for reason A (spec 3.4): surfaced as a
-    // suggestion on the response, not auto-merged.
-    let shareCandidates: any[] = [];
+    // Reason-A mandatory-sharing check (FR-008) — surfaced, never auto-merged.
+    let shareCandidates: unknown[] = [];
     if (reasonCode === "A_OVERTIME") {
       const { from, to } = findShareWindow(request.pickupTime);
       const candidates = await prisma.taxiBookingRequest.findMany({
@@ -190,34 +239,38 @@ requestsRouter.post("/:id/submit", async (req, res) => {
         },
         include: { employee: true },
       });
-      shareCandidates = candidates.filter((c: (typeof candidates)[number]) =>
-        sameLocality(c.journeyTo, request.journeyTo)
-      );
+      shareCandidates = candidates.filter((c) => sameLocality(c.journeyTo, request.journeyTo));
     }
 
-    const updated = await prisma.taxiBookingRequest.update({
-      where: { id: request.id },
-      data: { status: "PENDING_APPROVAL", submittedAt, lateBooking },
+    // Resolve the approver id now so the notification intent has a recipient.
+    const approverId = meta.requiresManComApprover
+      ? (await prisma.employee.findFirst({ where: { isManCom: true }, select: { id: true } }))?.id ?? null
+      : request.employee.managerId;
+
+    const updated = await prisma.$transaction(async (tx: Tx) => {
+      const r = await applyRequestTransition({
+        tx,
+        requestId: request.id,
+        from: "DRAFT",
+        to: "PENDING_APPROVAL",
+        actorId: req.currentEmployeeId!,
+        action: "SUBMIT",
+        note: lateBooking ? "Submitted after the policy deadline for this reason code" : undefined,
+        extraData: { submittedAt, lateBooking, eligibilityShortfalls, approverId },
+      });
+      await writeIntents(tx, "REQUEST_SUBMITTED", { request: { ...r, employee: request.employee } });
+      return r;
     });
 
-    await recordAuditEvent({
-      requestId: request.id,
-      actorId: req.currentEmployeeId!,
-      fromStatus: "DRAFT",
-      toStatus: "PENDING_APPROVAL",
-      note: lateBooking ? "Submitted after the policy deadline for this reason code" : undefined,
-    });
-
-    res.json({ request: updated, shareCandidates, lateBooking });
-  } catch (err) {
-    handleRuleViolation(res, err);
-  }
-});
+    res.json({ request: updated, shareCandidates, lateBooking, eligibilityShortfalls });
+  }),
+);
 
 const approveSchema = z.object({ note: z.string().optional() });
 
-requestsRouter.post("/:id/approve", async (req, res) => {
-  try {
+requestsRouter.post(
+  "/:id/approve",
+  wrap(async (req, res) => {
     const request = await prisma.taxiBookingRequest.findUnique({
       where: { id: req.params.id },
       include: { employee: true },
@@ -225,123 +278,157 @@ requestsRouter.post("/:id/approve", async (req, res) => {
     if (!request) return res.status(404).json({ error: "Request not found" });
     if (request.status !== "PENDING_APPROVAL") return res.status(409).json({ error: "Request is not pending approval" });
 
-    const approver = await prisma.employee.findUnique({ where: { id: req.currentEmployeeId! } });
-    if (!approver) return res.status(401).json({ error: "Unknown employee" });
+    const approver = await getCurrentEmployee(req);
+    if (!approver) return res.status(401).json({ error: "not authenticated" });
 
+    assertApproverFor(approver, { reasonCode: request.reasonCode, employee: request.employee });
     assertApproverEligible(approver, asReasonCode(request.reasonCode), request.employee);
     const { note } = approveSchema.parse(req.body ?? {});
 
-    const updated = await prisma.taxiBookingRequest.update({
-      where: { id: request.id },
-      data: { status: "APPROVED", approverId: approver.id, approvedAt: new Date() },
-    });
-    await recordAuditEvent({
-      requestId: request.id,
-      actorId: approver.id,
-      fromStatus: "PENDING_APPROVAL",
-      toStatus: "APPROVED",
-      note,
+    const updated = await prisma.$transaction(async (tx: Tx) => {
+      const r = await applyRequestTransition({
+        tx,
+        requestId: request.id,
+        from: "PENDING_APPROVAL",
+        to: "APPROVED",
+        actorId: approver.id,
+        action: "APPROVE",
+        note,
+        extraData: { approverId: approver.id, approvedAt: new Date() },
+      });
+      await writeIntents(tx, "REQUEST_APPROVED", { request: { ...r, employee: request.employee } });
+      return r;
     });
     res.json(updated);
-  } catch (err) {
-    handleRuleViolation(res, err);
-  }
-});
+  }),
+);
 
 const rejectSchema = z.object({ reason: z.string().min(1) });
 
-requestsRouter.post("/:id/reject", async (req, res) => {
-  const parsed = rejectSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+requestsRouter.post(
+  "/:id/reject",
+  wrap(async (req, res) => {
+    const parsed = rejectSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
-  if (!request) return res.status(404).json({ error: "Request not found" });
-  if (request.status !== "PENDING_APPROVAL") return res.status(409).json({ error: "Request is not pending approval" });
+    const request = await prisma.taxiBookingRequest.findUnique({
+      where: { id: req.params.id },
+      include: { employee: true },
+    });
+    if (!request) return res.status(404).json({ error: "Request not found" });
+    if (request.status !== "PENDING_APPROVAL") return res.status(409).json({ error: "Request is not pending approval" });
 
-  const updated = await prisma.taxiBookingRequest.update({
-    where: { id: request.id },
-    data: { status: "REJECTED", rejectionReason: parsed.data.reason, approverId: req.currentEmployeeId },
-  });
-  await recordAuditEvent({
-    requestId: request.id,
-    actorId: req.currentEmployeeId!,
-    fromStatus: "PENDING_APPROVAL",
-    toStatus: "REJECTED",
-    note: parsed.data.reason,
-  });
-  res.json(updated);
-});
+    const approver = await getCurrentEmployee(req);
+    if (!approver) return res.status(401).json({ error: "not authenticated" });
+    assertApproverFor(approver, { reasonCode: request.reasonCode, employee: request.employee });
 
-requestsRouter.post("/:id/cancel", async (req, res) => {
-  const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
-  if (!request) return res.status(404).json({ error: "Request not found" });
-  if (request.employeeId !== req.currentEmployeeId) return res.status(403).json({ error: "Not your request" });
-  if (!["DRAFT", "PENDING_APPROVAL"].includes(request.status)) {
-    return res.status(409).json({ error: "Only draft or pending requests can be cancelled" });
-  }
+    const updated = await prisma.$transaction(async (tx: Tx) => {
+      const r = await applyRequestTransition({
+        tx,
+        requestId: request.id,
+        from: "PENDING_APPROVAL",
+        to: "REJECTED",
+        actorId: approver.id,
+        action: "REJECT",
+        note: parsed.data.reason,
+        extraData: { rejectionReason: parsed.data.reason, approverId: approver.id },
+      });
+      await writeIntents(tx, "REQUEST_REJECTED", { request: { ...r, employee: request.employee } });
+      return r;
+    });
+    res.json(updated);
+  }),
+);
 
-  const updated = await prisma.taxiBookingRequest.update({
-    where: { id: request.id },
-    data: { status: "CANCELLED" },
-  });
-  await recordAuditEvent({
-    requestId: request.id,
-    actorId: req.currentEmployeeId!,
-    fromStatus: asRequestStatus(request.status),
-    toStatus: "CANCELLED",
-  });
-  res.json(updated);
-});
+requestsRouter.post(
+  "/:id/cancel",
+  wrap(async (req, res) => {
+    const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
+    if (!request) return res.status(404).json({ error: "Request not found" });
+    assertSelf(req.currentEmployeeId!, request.employeeId);
+    if (!["DRAFT", "PENDING_APPROVAL"].includes(request.status)) {
+      return res.status(409).json({ error: "Only draft or pending requests can be cancelled" });
+    }
+
+    const updated = await prisma.$transaction(async (tx: Tx) =>
+      applyRequestTransition({
+        tx,
+        requestId: request.id,
+        from: asRequestStatus(request.status),
+        to: "CANCELLED",
+        actorId: req.currentEmployeeId!,
+        action: "CANCEL",
+      }),
+    );
+    res.json(updated);
+  }),
+);
 
 const bookSchema = z.object({ taxiContactNumber: z.string().min(1), sharedGroupId: z.string().optional() });
 
-requestsRouter.post("/:id/book", async (req, res) => {
-  const parsed = bookSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+requestsRouter.post(
+  "/:id/book",
+  wrap(async (req, res) => {
+    const parsed = bookSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
-  if (!request) return res.status(404).json({ error: "Request not found" });
-  if (request.status !== "APPROVED") return res.status(409).json({ error: "Request must be Approved before booking" });
+    const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
+    if (!request) return res.status(404).json({ error: "Request not found" });
 
-  const updated = await prisma.taxiBookingRequest.update({
-    where: { id: request.id },
-    data: { status: "BOOKED", taxiContactNumber: parsed.data.taxiContactNumber, sharedGroupId: parsed.data.sharedGroupId },
-  });
-  await recordAuditEvent({
-    requestId: request.id,
-    actorId: req.currentEmployeeId!,
-    fromStatus: "APPROVED",
-    toStatus: "BOOKED",
-  });
-  res.json(updated);
-});
+    const me = await getCurrentEmployee(req);
+    if (request.employeeId !== req.currentEmployeeId && !me?.isHR) assertHR(me!);
+    if (request.status !== "APPROVED") return res.status(409).json({ error: "Request must be Approved before booking" });
+
+    const updated = await prisma.$transaction(async (tx: Tx) =>
+      applyRequestTransition({
+        tx,
+        requestId: request.id,
+        from: "APPROVED",
+        to: "BOOKED",
+        actorId: req.currentEmployeeId!,
+        action: "BOOK",
+        extraData: {
+          taxiContactNumber: parsed.data.taxiContactNumber,
+          sharedGroupId: parsed.data.sharedGroupId ?? null,
+        },
+      }),
+    );
+    res.json(updated);
+  }),
+);
 
 const completeSchema = z.object({
   actualPickupAt: z.coerce.date().optional(),
   actualDropoffAt: z.coerce.date().optional(),
 });
 
-requestsRouter.post("/:id/complete", async (req, res) => {
-  const parsed = completeSchema.safeParse(req.body ?? {});
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+requestsRouter.post(
+  "/:id/complete",
+  wrap(async (req, res) => {
+    const parsed = completeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
-  if (!request) return res.status(404).json({ error: "Request not found" });
-  if (request.status !== "BOOKED") return res.status(409).json({ error: "Request must be Booked before completing" });
+    const request = await prisma.taxiBookingRequest.findUnique({ where: { id: req.params.id } });
+    if (!request) return res.status(404).json({ error: "Request not found" });
 
-  const updated = await prisma.taxiBookingRequest.update({
-    where: { id: request.id },
-    data: {
-      status: "COMPLETED",
-      actualPickupAt: parsed.data.actualPickupAt ?? new Date(),
-      actualDropoffAt: parsed.data.actualDropoffAt,
-    },
-  });
-  await recordAuditEvent({
-    requestId: request.id,
-    actorId: req.currentEmployeeId!,
-    fromStatus: "BOOKED",
-    toStatus: "COMPLETED",
-  });
-  res.json(updated);
-});
+    const me = await getCurrentEmployee(req);
+    if (request.employeeId !== req.currentEmployeeId && !me?.isHR) assertHR(me!);
+    if (request.status !== "BOOKED") return res.status(409).json({ error: "Request must be Booked before completing" });
+
+    const updated = await prisma.$transaction(async (tx: Tx) =>
+      applyRequestTransition({
+        tx,
+        requestId: request.id,
+        from: "BOOKED",
+        to: "COMPLETED",
+        actorId: req.currentEmployeeId!,
+        action: "COMPLETE",
+        extraData: {
+          actualPickupAt: parsed.data.actualPickupAt ?? new Date(),
+          actualDropoffAt: parsed.data.actualDropoffAt ?? null,
+        },
+      }),
+    );
+    res.json(updated);
+  }),
+);

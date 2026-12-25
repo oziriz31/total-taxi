@@ -20,6 +20,18 @@ export type RequestStatus =
   | "PERSONAL_USE_CONFIRMED"
   | "CLEARED";
 
+export interface DeclaredCondition {
+  name: string;
+  type: "boolean" | "number";
+  label: string;
+  min?: number;
+}
+
+export interface ReasonEligibility {
+  dataVerifiable: Array<"noCompanyVehicle" | "noTransportAllowance">;
+  declaredConditions: DeclaredCondition[];
+}
+
 export interface ReasonCodeMeta {
   code: ReasonCode;
   label: string;
@@ -27,6 +39,7 @@ export interface ReasonCodeMeta {
   requiresDeclaration: boolean;
   requiresManComApprover: boolean;
   requiresWorkAttendanceClearance: boolean;
+  eligibility: ReasonEligibility;
 }
 
 export interface Employee {
@@ -51,6 +64,8 @@ export interface TaxiBookingRequest {
   reasonCode: ReasonCode;
   justification: string | null;
   declarationConfirmed: boolean;
+  eligibilityDeclarations: Record<string, unknown>;
+  eligibilityShortfalls: string[];
   journeyFrom: string;
   journeyTo: string;
   travelDate: string;
@@ -63,6 +78,7 @@ export interface TaxiBookingRequest {
   approvedAt: string | null;
   rejectionReason: string | null;
   workAttendanceClearedAt: string | null;
+  workAttendanceClearedById: string | null;
   actualPickupAt: string | null;
   actualDropoffAt: string | null;
   personalUseFlag: boolean;
@@ -71,17 +87,34 @@ export interface TaxiBookingRequest {
   createdAt: string;
   updatedAt: string;
   auditEvents?: AuditEvent[];
+  notificationIntents?: NotificationIntent[];
   personalUseCharge?: PersonalUseCharge | null;
 }
 
+export type AuditEntityType = "REQUEST" | "INVOICE_BATCH" | "INVOICE_LINE" | "PERSONAL_USE_CHARGE";
+
 export interface AuditEvent {
   id: string;
-  requestId: string;
+  entityType: AuditEntityType;
+  entityId: string;
+  requestId: string | null;
   actorId: string;
+  action: string;
   fromStatus: RequestStatus | null;
-  toStatus: RequestStatus;
+  toStatus: RequestStatus | null;
   note: string | null;
   createdAt: string;
+}
+
+export interface NotificationIntent {
+  id: string;
+  event: string;
+  requestId: string | null;
+  batchId: string | null;
+  recipientId: string;
+  reason: string;
+  createdAt: string;
+  deliveredAt: string | null;
 }
 
 export interface PersonalUseCharge {

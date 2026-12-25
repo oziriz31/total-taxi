@@ -13,6 +13,7 @@ export const theme = createTheme({
     success: { main: "#047857", dark: "#065f46" }, // emerald-700 / emerald-800
     warning: { main: "#92400e", dark: "#78350f" }, // amber-800 / amber-900
     secondary: { main: "#6d28d9", dark: "#5b21b6" }, // violet-700 / violet-800
+    info: { main: "#1e40af" },
     background: { default: "#f8fafc", paper: "#ffffff" },
   },
   typography: {
@@ -27,6 +28,19 @@ export const theme = createTheme({
     MuiTableCell: {
       styleOverrides: {
         head: { fontWeight: 600, color: "#6b7280" },
+      },
+    },
+    // A visible focus ring on every interactive element for keyboard users
+    // (docs/ui-ux-design-requirements.md §7). MUI removes browser defaults;
+    // this restores an explicit one.
+    MuiButtonBase: {
+      styleOverrides: {
+        root: {
+          "&.Mui-focusVisible": {
+            outline: "3px solid #1d4ed8",
+            outlineOffset: 2,
+          },
+        },
       },
     },
   },

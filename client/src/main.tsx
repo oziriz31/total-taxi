@@ -8,7 +8,7 @@ import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs'
 import './index.css'
 import App from './App.tsx'
 import { theme } from './theme'
-import { IdentityProvider } from './identity/IdentityContext'
+import { AuthProvider } from './auth/AuthContext'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -16,9 +16,9 @@ createRoot(document.getElementById('root')!).render(
       <CssBaseline />
       <LocalizationProvider dateAdapter={AdapterDayjs}>
         <BrowserRouter>
-          <IdentityProvider>
+          <AuthProvider>
             <App />
-          </IdentityProvider>
+          </AuthProvider>
         </BrowserRouter>
       </LocalizationProvider>
     </ThemeProvider>

@@ -1,8 +1,27 @@
 import { ReasonCode } from "./enums";
 
 // Mirrors docs/taxi-management-module-spec.md section 1.2 (Appendix 1 "Approved
-// Reasons for Taxi Use" table). Kept as data, not scattered `if`s, so the
-// per-reason preconditions stay auditable against the policy document.
+// Reasons for Taxi Use") and specs/001-taxi-management/research.md R7. Kept as
+// data, not scattered `if`s, so the per-reason preconditions stay auditable
+// against the policy document (constitution I).
+
+export type DeclaredConditionType = "boolean" | "number";
+
+export interface DeclaredCondition {
+  name: string;
+  type: DeclaredConditionType;
+  label: string;
+  /** For `number` conditions: the minimum affirming value. */
+  min?: number;
+}
+
+export interface ReasonEligibility {
+  /** Predicates checked against Employee data that HARD-BLOCK submission when unmet (FR-001a). */
+  dataVerifiable: Array<"noCompanyVehicle" | "noTransportAllowance">;
+  /** Inputs the form must collect + the request must store; unmet ones are flagged, not blocked (FR-001b). */
+  declaredConditions: DeclaredCondition[];
+}
+
 export interface ReasonCodeMeta {
   code: ReasonCode;
   label: string;
@@ -10,7 +29,10 @@ export interface ReasonCodeMeta {
   requiresDeclaration: boolean; // "all alternative transport options exhausted"
   requiresManComApprover: boolean; // must route to a ManCom member, not just N+1
   requiresWorkAttendanceClearance: boolean; // reason G's second gate
+  eligibility: ReasonEligibility;
 }
+
+const NO_ELIGIBILITY: ReasonEligibility = { dataVerifiable: [], declaredConditions: [] };
 
 export const REASON_CODES: ReasonCodeMeta[] = [
   {
@@ -21,6 +43,13 @@ export const REASON_CODES: ReasonCodeMeta[] = [
     requiresDeclaration: true,
     requiresManComApprover: false,
     requiresWorkAttendanceClearance: false,
+    eligibility: {
+      dataVerifiable: ["noCompanyVehicle", "noTransportAllowance"],
+      declaredConditions: [
+        { name: "authorisedOvertimeHours", type: "number", min: 2, label: "Authorised overtime hours" },
+        { name: "finishesAfter1630", type: "boolean", label: "Finishing work after 16:30" },
+      ],
+    },
   },
   {
     code: "B_NIGHT_SHIFT",
@@ -30,6 +59,16 @@ export const REASON_CODES: ReasonCodeMeta[] = [
     requiresDeclaration: true,
     requiresManComApprover: false,
     requiresWorkAttendanceClearance: false,
+    eligibility: {
+      dataVerifiable: [],
+      declaredConditions: [
+        {
+          name: "publicTransportUnavailableOrCeased",
+          type: "boolean",
+          label: "Normal public transport unavailable or ceased",
+        },
+      ],
+    },
   },
   {
     code: "C_APPOINTMENT",
@@ -39,6 +78,10 @@ export const REASON_CODES: ReasonCodeMeta[] = [
     requiresDeclaration: true,
     requiresManComApprover: false,
     requiresWorkAttendanceClearance: false,
+    eligibility: {
+      dataVerifiable: ["noCompanyVehicle"],
+      declaredConditions: [],
+    },
   },
   {
     code: "D_COMPANY_EVENT",
@@ -48,6 +91,16 @@ export const REASON_CODES: ReasonCodeMeta[] = [
     requiresDeclaration: true,
     requiresManComApprover: false,
     requiresWorkAttendanceClearance: false,
+    eligibility: {
+      dataVerifiable: [],
+      declaredConditions: [
+        {
+          name: "messengerDriversUnavailable",
+          type: "boolean",
+          label: "Messenger/Drivers pool unavailable",
+        },
+      ],
+    },
   },
   {
     code: "E_AIRPORT_TRANSFER",
@@ -57,15 +110,25 @@ export const REASON_CODES: ReasonCodeMeta[] = [
     requiresDeclaration: true,
     requiresManComApprover: false,
     requiresWorkAttendanceClearance: false,
+    eligibility: {
+      dataVerifiable: [],
+      declaredConditions: [
+        {
+          name: "messengerDriversUnavailable",
+          type: "boolean",
+          label: "Messenger/Drivers pool unavailable",
+        },
+      ],
+    },
   },
   {
     code: "F_MEDICAL",
     label: "F - Medical",
-    description:
-      "Being sent home from work due to ill health or other compassionate grounds.",
+    description: "Being sent home from work due to ill health or other compassionate grounds.",
     requiresDeclaration: false, // urgency overrides exhaustion-of-alternatives requirement
     requiresManComApprover: false,
     requiresWorkAttendanceClearance: false,
+    eligibility: NO_ELIGIBILITY,
   },
   {
     code: "G_EMERGENCY_WORK",
@@ -75,15 +138,16 @@ export const REASON_CODES: ReasonCodeMeta[] = [
     requiresDeclaration: true,
     requiresManComApprover: true,
     requiresWorkAttendanceClearance: true,
+    eligibility: NO_ELIGIBILITY,
   },
   {
     code: "H_EXCEPTIONAL_CASE",
     label: "H - Exceptional Case",
-    description:
-      "Employees under exceptional circumstances, approved by their respective ManCom member.",
+    description: "Employees under exceptional circumstances, approved by their respective ManCom member.",
     requiresDeclaration: true,
     requiresManComApprover: true,
     requiresWorkAttendanceClearance: false,
+    eligibility: NO_ELIGIBILITY,
   },
 ];
 

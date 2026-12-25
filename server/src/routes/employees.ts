@@ -1,7 +1,9 @@
 import { Router } from "express";
 import { prisma } from "../lib/prisma";
+import { requireCurrentUser } from "../lib/currentUser";
 
 export const employeesRouter = Router();
+employeesRouter.use(requireCurrentUser);
 
 employeesRouter.get("/", async (_req, res) => {
   const employees = await prisma.employee.findMany({
